@@ -26,6 +26,9 @@ run-name: >-
   inputs.opcua-modules-ref || 'opcua_modules_ref') }}
 
 on:
+  # Temporary, until the workflow is on main: a push registers it, so that workflow_dispatch works on this branch
+  push:
+    branches: [bundle-tests]
   workflow_call:
     inputs:
       opendaq-ref:
