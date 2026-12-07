@@ -1,0 +1,214 @@
+name: Integration tests (bundle)
+
+# Builds only the test apps, against the openDAQ bundle of the given core, OpcUaModules and LTStreamingModulesModern
+# commits, installed from its package, and runs them:
+#
+#   caller (core, a module, or this repository by hand)
+#    └─ integration-tests-bundle.yml
+#         ├─ resolve           the refs → full commits (empty: the ref files of this workflow's commit)
+#         ├─ bundle            openDAQ-bundle's bundle.yml at those commits, for BUILD_JOB alone, without the modules
+#         │                    the tests do not load: a layer the registry lacks a staging of is staged in this run;
+#         │                    the installer lands in the artifact package-<BUILD_JOB>
+#         ├─ build-and-test    openDAQ-CI's reusable.yml, BUILD_JOB: the bundle's .deb installed (/opt/opendaq, core
+#         │                    and every module), the test apps configured with ci-prebuilt, built and run
+#         └─ report            the test results as annotations
+#
+# Nothing of core and the modules is built here but what bundle.yml stages; the tests find the installed core with
+# find_package(openDAQ) and the modules in its lib/modules. The sources of core (config_protocol headers, which core
+# does not install yet) and of LT (TLS fixtures) are fetched at the commits tested.
+#
+# A caller grants "contents: read" and "packages: write" (bundle.yml's stage jobs ask for write; called from another
+# repository they never push), and calls this once per run, from a run that uploads no <staging>-staging-*, staging-*,
+# package-* or integration-tests-* artifacts of its own. Concurrency and run-name are the caller's.
+run-name: >-
+  ${{ format('Integration tests (bundle) - core: {0} - LT: {1} - OPC UA: {2}',
+  inputs.opendaq-ref || 'opendaq_ref', inputs.lt-modules-ref || 'lt_modules_ref',
+  inputs.opcua-modules-ref || 'opcua_modules_ref') }}
+
+on:
+  # Temporary, until the workflow is on main: a push registers it, so that workflow_dispatch works on this branch
+  push:
+    branches: [bundle-tests]
+  workflow_call:
+    inputs:
+      opendaq-ref:
+        description: "openDAQ: a branch, tag or full commit SHA, e.g. pull/1363/head (empty: opendaq_ref)"
+        type: string
+        default: ''
+      lt-modules-ref:
+        description: "LTStreamingModulesModern: a branch, tag or full commit SHA (empty: lt_modules_ref)"
+        type: string
+        default: ''
+      opcua-modules-ref:
+        description: "OpcUaModules: a branch, tag or full commit SHA (empty: opcua_modules_ref)"
+        type: string
+        default: ''
+    outputs:
+      revisions:
+        description: >-
+          The commits tested, e.g. {"opendaq": "8cb3f03…", "lt-streaming-modules": "7d9e506…",
+          "opcua-modules": "4cf5a9e…"}
+        value: ${{ jobs.resolve.outputs.revisions }}
+      matrix:
+        description: The build-and-test jobs (openDAQ-CI's matrix), with the name of each job's test results artifact
+        value: ${{ jobs.build-and-test.outputs.matrix }}
+  workflow_dispatch:
+    inputs:
+      opendaq-ref:
+        description: "openDAQ: a branch, tag or full commit SHA, e.g. pull/1363/head (empty: opendaq_ref)"
+        type: string
+        default: ''
+      lt-modules-ref:
+        description: "LTStreamingModulesModern: a branch, tag or full commit SHA (empty: lt_modules_ref)"
+        type: string
+        default: ''
+      opcua-modules-ref:
+        description: "OpcUaModules: a branch, tag or full commit SHA (empty: opcua_modules_ref)"
+        type: string
+        default: ''
+
+permissions:
+  contents: read
+
+env:
+  # The build job (openDAQ-CI's catalog) the bundle is packed in and the tests are built in: the same toolchain
+  BUILD_JOB: ubuntu-22.04-x86_64-ninja-gcc-release
+
+jobs:
+  resolve:
+    name: Resolve commits
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      opendaq-sha: ${{ steps.resolve.outputs.opendaq-sha }}
+      lt-modules-sha: ${{ steps.resolve.outputs.lt-modules-sha }}
+      opcua-modules-sha: ${{ steps.resolve.outputs.opcua-modules-sha }}
+      revisions: ${{ steps.jobs.outputs.revisions }}
+      include-jobs: ${{ steps.jobs.outputs.include-jobs }}
+      package-artifact: ${{ steps.jobs.outputs.package-artifact }}
+      # This workflow's repository and commit, also when called from another repository: for build-and-test's
+      # checkout ("with" of a called workflow cannot read the job context)
+      workflow-repository: ${{ job.workflow_repository }}
+      workflow-sha: ${{ job.workflow_sha }}
+    steps:
+      # The ref files of this workflow's commit, also when called from another repository
+      - uses: actions/checkout@v7
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+
+      - name: Resolve the refs to commits
+        id: resolve
+        env:
+          OPENDAQ_REF: ${{ inputs.opendaq-ref }}
+          LT_MODULES_REF: ${{ inputs.lt-modules-ref }}
+          OPCUA_MODULES_REF: ${{ inputs.opcua-modules-ref }}
+          INTEGRATION_TESTS_SHA: ${{ job.workflow_sha }}
+        run: python3 .github/scripts/resolve_refs.py
+
+      # BUILD_JOB as reusable.yml's include-jobs and the name of the bundle's artifact ("with" cannot read env)
+      - name: The bundle's platform
+        id: jobs
+        shell: python3 {0}
+        env:
+          OPENDAQ: ${{ steps.resolve.outputs.opendaq-sha }}
+          LT: ${{ steps.resolve.outputs.lt-modules-sha }}
+          OPCUA: ${{ steps.resolve.outputs.opcua-modules-sha }}
+        run: |
+          import json, os
+
+          job = os.environ["BUILD_JOB"]
+          revisions = {"opendaq": os.environ["OPENDAQ"], "lt-streaming-modules": os.environ["LT"],
+                       "opcua-modules": os.environ["OPCUA"]}
+          outputs = {"revisions": json.dumps(revisions), "include-jobs": json.dumps([job]),
+                     "package-artifact": f"package-{job}"}
+          print(json.dumps(outputs, indent=2))
+          with open(os.environ["GITHUB_OUTPUT"], "a") as f:
+              for key, value in outputs.items():
+                  f.write(f"{key}={value}\n")
+
+  # The bundle of the three commits, MQTTStreamingModule and ASAM-CMP-Modules left out: the tests load neither. A ref
+  # cannot come from an expression: openDAQ-bundle's branch with exclude-jobs until it is on its main
+  bundle:
+    name: Bundle
+    needs: resolve
+    permissions:
+      contents: read
+      packages: write     # asked for by the layers' stage jobs; called from here they never push
+    uses: openDAQ/openDAQ-bundle/.github/workflows/bundle.yml@bundle/exclude-jobs
+    with:
+      opendaq: ${{ needs.resolve.outputs.opendaq-sha }}
+      opcua-modules: ${{ needs.resolve.outputs.opcua-modules-sha }}
+      lt-streaming-modules: ${{ needs.resolve.outputs.lt-modules-sha }}
+      exclude-stagings: mqtt-module;asam-cmp-modules
+      # BUILD_JOB alone: the bundle's other platforms
+      exclude-jobs: '["windows-*", "macos-*", "*-armv8-*"]'
+
+  # The bundle's .deb into bundle/ (reusable.yml copies an artifact without a tarball as it is), installed by the run
+  # command once it is there, with the libraries it depends on; then the sources of LT (TLS fixtures) and core
+  # (config_protocol headers). The job runs as root in an ubuntu:22.04 container, whose package lists the job's
+  # bootstrap has fetched. reusable.yml checks out this repository at this workflow's commit, also when the run is
+  # another repository's
+  build-and-test:
+    name: Build and test
+    needs: [resolve, bundle]
+    uses: openDAQ/openDAQ-CI/.github/workflows/reusable.yml@reusable/run-after-artifacts
+    with:
+      repository: ${{ needs.resolve.outputs.workflow-repository }}
+      ref: ${{ needs.resolve.outputs.workflow-sha }}
+      include-jobs: ${{ needs.resolve.outputs.include-jobs }}
+      # integration-tests-test-results-<job>, apart from the bundle's staging-*, package-* and <staging>-staging-*
+      upload-pattern: 'integration-tests-*'
+      packages: >
+        [
+          {
+            "artifacts": [{"name": "${{ needs.resolve.outputs.package-artifact }}", "dir": "bundle"}],
+            "run": "apt-get install -y --no-install-recommends ./bundle/bundle/*.deb && python3 .github/scripts/fetch_sources.py --lt-modules ${{ needs.resolve.outputs.lt-modules-sha }} --opendaq ${{ needs.resolve.outputs.opendaq-sha }}"
+          }
+        ]
+      cmake-presets: >
+        [
+          {
+            "configure-preset": "ci-prebuilt",
+            "test-preset": "ci-tests",
+            "build-targets": ["test_ref_modules", "test_device_modules", "test_device_modules_streaming"],
+            "cache-externals": true,
+            "cache-variables": {
+              "CMAKE_PREFIX_PATH": "/opt/opendaq",
+              "FETCHCONTENT_SOURCE_DIR_LTSTREAMINGMODULESMODERN": "${sourceDir}/build/_src/LTStreamingModulesModern",
+              "LT_MODULES_REF": "${{ needs.resolve.outputs.lt-modules-sha }}",
+              "OPENDAQ_INTEGRATION_TESTS_CONFIG_PROTOCOL_INCLUDE_DIR": "${sourceDir}/build/_src/openDAQ/shared/libraries/config_protocol/include"
+            }
+          }
+        ]
+
+  # As in integration-tests.yml: the test results of each build-and-test job as annotations
+  report:
+    name: Report ${{ matrix.name }}
+    needs: build-and-test
+    if: ${{ !cancelled() && needs.build-and-test.outputs.matrix != '' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.build-and-test.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          repository: ${{ job.workflow_repository }}
+          ref: ${{ job.workflow_sha }}
+
+      # A pattern rather than a name (integration-tests-test-results-<job>), so that a missing artifact is not an error
+      - name: Download the test results
+        uses: actions/download-artifact@v7
+        with:
+          pattern: ${{ matrix.gtest-artifact }}
+          path: test-results
+          merge-multiple: true
+
+      - name: Report the test results
+        env:
+          JOB: ${{ matrix.name }}
+        run: >
+          python3 .github/scripts/annotate_test_results.py --platform "$JOB"
+          --gtest-xml-dir test-results --ctest-junit test-results/ctest/ctest-junit.xml

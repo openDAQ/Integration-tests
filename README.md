@@ -69,6 +69,7 @@ ctest --preset msvc22-prebuilt
 * The LT streaming TLS fixtures come from the LTStreamingModulesModern sources at `LT_MODULES_REF`.
 * Cores do not install config_protocol yet: its headers come from core's sources at the staged commit (`python .github/scripts/fetch_sources.py --opendaq <commit>` puts core in `build/_src/openDAQ`).
 * The workflow `integration-tests-prebuilt.yml` does the same in GitHub Actions. Started by hand, it pulls the stagings from ghcr. Called by another workflow (`workflow_call`), it takes them from ghcr or from the artifacts of the caller's run (input `staging-source`); its header lists what a caller has to provide.
+* The workflow `integration-tests-bundle.yml` tests an openDAQ bundle instead of stagings: it calls openDAQ-bundle's `bundle.yml` for the given core, OPC UA and LT commits (Ubuntu 22.04 x86_64 only), installs the bundle's `.deb` into `/opt/opendaq` and builds the test apps against it, with the core and every module from there. Its header lists what a caller has to grant.
 * See [CMake-Options.md](CMake-Options.md#prebuilt-core-and-modules) for all the options.
 
 ## Regression tests
